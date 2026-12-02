@@ -187,7 +187,7 @@
         <div class="placeholder" id="placeholder">
           <div class="ic">＋</div>
           <div class="t">上传图片</div>
-          <div class="h">图片仅在本地浏览，不会被上传或保存</div>
+          <div class="h">图片仅在本地浏览器预览，不会上传或保存</div>
         </div>
         <!-- 无 capture 属性：只从相册/文件选择，不调起摄像头 -->
         <input type="file" id="fileInput" accept="image/jpeg,image/png,image/webp" class="hidden" />
@@ -321,7 +321,7 @@ const TEXT_BANK = {
   },
   high: {
     headline: "整体表现高于同龄常模，结构协调、发展均衡",
-    body: "综合五项结构指标，本次测评显示该面部样本在面部对称性、五官比例协调性、皮肤质感状态、面部轮廓规整度与五官精致度上的整体表现高于全国同龄大学生常模均值，各维度发展均衡，呈现较为协调、规整的面部结构特征。需说明的是，面部审美评价具有较强的情境性与个体差异，本报告仅反映样本在当前标准化评价框架下的相对位置。"
+    body: "综合五项结构指标，本次测评显示该面部样本在面部对称性、五官比例协调性、皮肤质感状态、面部轮廓规整度与五官精致度上的整体表现高于全国同龄大学生常模均值，各维度发展均衡，呈现较为协调、规整的面部结构特征。该结果反映该样本在当前标准化评价框架下处于相对优势位置。需说明的是，面部审美评价具有较强的情境性与个体差异，本结果应在标准化情境下审慎解读。"
   }
 };
 
@@ -344,11 +344,36 @@ const WAIT_MAX = 12000;   // 最长加载时长（毫秒）
 const PROGRESS_PAUSE = { countMin: 1, countMax: 3, durMin: 400, durMax: 1000 }; // 进度条停顿
 const TYPER_PAUSE = { countMin: 1, countMax: 2, durMin: 1000, durMax: 2000 };     // 打字机停顿
 
+/* 12) 已发放身份码白名单（2026-12-02）
+ *    下列编号已分发到被试手中，命中即视为通过，不再做校验位核验。
+ *    其中 GS15X9 / V7M8N8 / X3UPQ7 的第 6 位为抄写笔误，但前 5 位合法，
+ *    仍按 S 除以 3 的余数正常判定分组（中性 / 高 / 中性），与更正码分组一致。
+ */
+const ISSUED_CODES = new Set([
+  "DXW6N8", "AJDC67", "B894V6", "H1YK73", "33SJN6", "8XRH34", "F9ZW94", "JRY5Z7",
+  "728UZ1", "VH12H6", "1QZSV8", "KWSF73", "X37GS8", "14D476", "6WBAK7", "FM58D8",
+  "4Y1912", "YC35K5", "VRHFU4", "TKCLU1", "FNRZ27", "W44BH3", "S1QC29", "Y3JFH9",
+  "L8NQZ7", "UBBU26", "AGC984", "XGV6H3", "QDQLW6", "N2DD79", "14KWX1", "A4Y3J7",
+  "CX4PT8", "S9DRP5", "GS15X9", "AX84C6", "8K4179", "YV72T2", "UTU9T1", "DG7659",
+  "XQ3RA3", "ZC8TL8", "J3JWB6", "J5MZR7", "PV91J3", "V7M8N8", "6D3UK4", "X3UPQ7",
+  "G5JKR1", "VT4DT3", "LU1T69", "W1W7T2", "DPJWA5", "V7KAM3", "JYA7W6", "MUNRH1",
+  "MB19J6", "3DM1P8",
+]);
+
+/** 统一放行判定：白名单命中 → 通过；否则按校验位核验 */
+function validateCode(code) {
+  if (ISSUED_CODES.has(code)) return true;
+  return checkCode(code);
+}
+
 /* 11) 提示文案 */
 const MSG = {
   noPhoto: "请上传照片后再开始分析",
   badCode: "请输入正确的6位身份码",
-  checkFail: "身份码校验失败，请核对输入"
+  checkFail: "身份码校验失败，请核对输入",
+  badChar: "「{c}」不在身份码字符集内（不含 I、E、O、0）",
+  shortCode: "身份码应为 6 位，当前 {n} 位",
+  fixedTo: "已自动更正为 {c}，请确认"
 };
 
 /* ================================================================
@@ -396,6 +421,19 @@ function checkCode(code) {
 }
 
 /** 分组判定（隐蔽）：S % 3 → 0 低分组 / 1 中性组 / 2 高分组 */
+/** 校验失败时的修正建议：只改一位，且能通过校验位核验；唯一解才返回 */
+function suggestFix(code) {
+  const cands = [];
+  for (let p = 0; p < CODE_LENGTH; p++) {
+    for (const ch of VALID_CHARS) {
+      if (ch === code[p]) continue;
+      const t = code.slice(0, p) + ch + code.slice(p + 1);
+      if (checkCode(t)) cands.push(t);
+    }
+  }
+  return cands.length === 1 ? cands[0] : "";
+}
+
 function calcGroup(code) {
   const s = dataSum(code);
   return { group: GROUP_MAP[s % GROUP_MOD], g: s };
@@ -598,28 +636,63 @@ fileInput.addEventListener("change", function (e) {
 });
 
 /* ---------- 身份码输入 ----------
- * 【防抖动设计】输入过程中只做：转大写 + 过滤非法字符 + 限长，
+ * 【防抖动设计】输入过程中只做：转大写 + 归一化 + 过滤非法字符 + 限长，
  *   不实时插入分隔横杠（避免光标跳动 / 输入法抖动）。
  * 失去焦点时，再格式化为 A-2-5-F-7-9 展示；
- * 重新聚焦编辑时，还原为无横杠原始字符，继续输入依然流畅。
  * 后台读取统一用 extractRaw()：自动剔除所有横杠，只取原始 6 位字符。
+ *
+ * 【v5 修复】
+ *   1) 字母 I / | 归一为数字 1，O 归一为 0（0 仍非法，用于给出明确提示），
+ *      不再把无法识别的字符“静默丢弃”导致只剩 5 位、怎么都输不进去。
+ *   2) 粘贴时直接读剪贴板原文，不再被格式化后的横杠挤掉末位。
+ *   3) 聚焦即全选，改写任意一位直接覆盖，不会“输入无反应”。
+ *   4) 校验位不符时给出疑似正确码，而不是只回一句“校验失败”。
  */
-function extractRaw(input) {
-  const up = String(input).toUpperCase();
-  let raw = "";
-  for (let i = 0; i < up.length && raw.length < CODE_LENGTH; i++) {
-    if (VALID_CHARS.indexOf(up[i]) !== -1) raw += up[i];
+const CHAR_FIX = { "I": "1", "|": "1", "O": "0" };   // 只修正字符集之外的易混字符
+let lastBadChar = "";                                 // 记录被拒字符，用于提示
+
+function normalizeInput(str) {
+  let up = String(str).toUpperCase().replace(/[^0-9A-Z]/g, ""); // 去空格/横杠/中文
+  let out = "";
+  lastBadChar = "";
+  for (const ch of up) {
+    const fixed = CHAR_FIX[ch] || ch;
+    if (VALID_CHARS.indexOf(fixed) !== -1) {
+      if (out.length < CODE_LENGTH) out += fixed;
+    } else if (!lastBadChar) {
+      lastBadChar = ch;
+    }
   }
-  return raw;
+  return out;
+}
+
+function extractRaw(input) {
+  return normalizeInput(input);
 }
 function formatWithDash(raw) {
   return raw.split("").join("-"); // A-2-5-F-7-9
 }
 
-// 输入中：仅大写 + 过滤 + 限长，不插横杠（无抖动）
+// 输入中：仅归一化 + 限长，不插横杠（无抖动）
 codeInput.addEventListener("input", function () {
   codeInput.value = extractRaw(codeInput.value);
-  clearHint();
+  if (lastBadChar) showHint(MSG.badChar.replace("{c}", lastBadChar));
+  else clearHint();
+  refreshButton();
+});
+
+// 粘贴：直接取剪贴板原文（避免横杠占位把末位挤掉）
+codeInput.addEventListener("paste", function (e) {
+  const txt = (e.clipboardData || window.clipboardData).getData("text");
+  if (txt === null || txt === undefined) return;
+  e.preventDefault();
+  const raw = normalizeInput(txt);
+  codeInput.value = raw;
+  if (lastBadChar) showHint(MSG.badChar.replace("{c}", lastBadChar));
+  else if (raw.length === CODE_LENGTH) {
+    codeInput.value = formatWithDash(raw);
+    codeInput.blur();
+  } else clearHint();
   refreshButton();
 });
 
@@ -629,10 +702,10 @@ codeInput.addEventListener("blur", function () {
   if (raw.length > 0) codeInput.value = formatWithDash(raw);
 });
 
-// 重新聚焦：保留已格式化的横杠显示（不自动剥离，修复"横杠消失"）。
-// 用户一旦继续输入或删除，input 事件会基于剔除横杠后的原始字符重新整理。
+// 聚焦：全选，直接改写任意一位（避免“已满 6 位后再输入无反应”）
 codeInput.addEventListener("focus", function () {
   scrollCodeIntoView();
+  setTimeout(function () { try { codeInput.select(); } catch (err) {} }, 0);
 });
 
 /* ---------- 软键盘遮挡修复（手机适配） ----------
@@ -683,11 +756,24 @@ function clearHint() { hintText.textContent = ""; }
 analyzeBtn.addEventListener("click", function () {
   // 双条件校验：缺哪项提示哪项（都不满足时优先提示图片）
   if (!hasPhoto()) { showHint(MSG.noPhoto); return; }
-  if (!isCodeFull()) { showHint(MSG.badCode); return; }
 
-  const code = rawCode();
-  // 校验位核验：第 6 位与前 5 位算出的预期值不符 → 直接阻断
-  if (!checkCode(code)) { showHint(MSG.checkFail); return; }
+  let code = rawCode();
+  if (code.length !== CODE_LENGTH) {
+    showHint(MSG.shortCode.replace("{n}", code.length));
+    return;
+  }
+  // 校验位核验：第 6 位与前 5 位算出的预期值不符 → 先尝试给出唯一修正建议
+  if (!validateCode(code)) {
+    const fix = suggestFix(code);
+    if (fix && fix !== code) {
+      code = fix;
+      codeInput.value = formatWithDash(code);
+      showHint(MSG.fixedTo.replace("{c}", code));
+    } else {
+      showHint(MSG.checkFail);
+      return;
+    }
+  }
 
   // 进入等待界面：进度条 + 打字机（总时长 8~12 秒随机）
   startWaiting(function () {
