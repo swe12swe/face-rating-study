@@ -1,4 +1,6 @@
 <!DOCTYPE html>
+<!-- index_V6：手机端身份码输入修复版（组合输入保护 / NFKC 全角归一 / 易混字符归一），
+     外观与功能结构未改动。基于 index.html（v5）修改于 2026-12-03。 -->
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
@@ -176,8 +178,9 @@
     <div class="card">
       <h2>输入身份码</h2>
       <div class="field-label">请对照纸条依次输入 6 位身份码</div>
-      <input type="text" id="codeInput" inputmode="text" autocomplete="off"
-             spellcheck="false" placeholder="6 位身份码" />
+      <input type="text" id="codeInput" inputmode="latin" autocomplete="off"
+             autocapitalize="characters" autocorrect="off" spellcheck="false"
+             enterkeyhint="done" placeholder="6 位身份码" />
       <div class="code-hint">（请将身份码<strong style="color:red; font-weight:700; font-size:1.2em;">复制粘贴</strong>于此区域，完成后自动显示为 X-X-X-X-X-X）</div>
     </div>
 
@@ -363,6 +366,8 @@ const ISSUED_CODES = new Set([
 /** 统一放行判定：白名单命中 → 通过；否则按校验位核验 */
 function validateCode(code) {
   if (ISSUED_CODES.has(code)) return true;
+  if (!code || code.length !== CODE_LENGTH) return false;
+  for (const ch of code) if (VALID_CHARS.indexOf(ch) === -1) return false;   // 防 NaN
   return checkCode(code);
 }
 
@@ -648,19 +653,33 @@ fileInput.addEventListener("change", function (e) {
  *   3) 聚焦即全选，改写任意一位直接覆盖，不会“输入无反应”。
  *   4) 校验位不符时给出疑似正确码，而不是只回一句“校验失败”。
  */
-const CHAR_FIX = { "I": "1", "|": "1", "O": "0" };   // 只修正字符集之外的易混字符
+/* 易混字符归一：
+ *   Ⅰ/І(西里尔)/|/｜/l(小写 L 会先转大写，故不在此列) → 1
+ *   O/О(西里尔)/〇 → 0（0 本身非法，保留用于给出明确提示）
+ *   全角与其它兼容字符统一交给 NFKC 处理。 */
+const CHAR_FIX = {
+  "I": "1", "|": "1", "｜": "1", "Ⅰ": "1", "І": "1", "ı": "1",
+  "O": "0", "О": "0", "〇": "0",
+};
 let lastBadChar = "";                                 // 记录被拒字符，用于提示
 
 function normalizeInput(str) {
-  let up = String(str).toUpperCase().replace(/[^0-9A-Z]/g, ""); // 去空格/横杠/中文
+  // 1) NFKC：把全角「３ＤＭＩＰ８」、兼容字符统一成半角；iOS/安卓中文输入法常见
+  let text;
+  try { text = String(str).normalize("NFKC"); } catch (e) { text = String(str); }
+  // 2) 去掉零宽字符、控制字符、BOM（粘贴自微信/网页时常见）
+  text = text.replace(/[\u0000-\u001F\u007F\u200B-\u200F\u2028\u2029\uFEFF]/g, "");
+  // 3) 逐字符：先查易混字符表，再判断是否属于合法字符集
+  //    （顺序不能反：竖线、西里尔字母等不在 [0-9A-Z] 内，先过滤会被直接删掉）
   let out = "";
   lastBadChar = "";
-  for (const ch of up) {
-    const fixed = CHAR_FIX[ch] || ch;
+  for (const rawCh of text) {
+    const upper = rawCh.toUpperCase();
+    const fixed = CHAR_FIX[upper] || CHAR_FIX[rawCh] || upper;
     if (VALID_CHARS.indexOf(fixed) !== -1) {
       if (out.length < CODE_LENGTH) out += fixed;
-    } else if (!lastBadChar) {
-      lastBadChar = ch;
+    } else if (/[0-9A-Z]/.test(upper) && !lastBadChar) {
+      lastBadChar = upper; // 只把“像身份码字符”的非法字符提示给用户，空格/标点静默忽略
     }
   }
   return out;
@@ -674,7 +693,20 @@ function formatWithDash(raw) {
 }
 
 // 输入中：仅归一化 + 限长，不插横杠（无抖动）
-codeInput.addEventListener("input", function () {
+// 【v6 关键修复】输入法"组合中"不能改写 value：
+//   安卓/微信的拼音、手写、语音输入在 composition 期间被改写会直接吞字，
+//   手机上表现为"输不进去""只进去一半""3DMIP8 卡住"。
+let composing = false;
+codeInput.addEventListener("compositionstart", function () { composing = true; });
+codeInput.addEventListener("compositionend", function () {
+  composing = false;
+  codeInput.value = extractRaw(codeInput.value);
+  if (lastBadChar) showHint(MSG.badChar.replace("{c}", lastBadChar));
+  else clearHint();
+  refreshButton();
+});
+codeInput.addEventListener("input", function (e) {
+  if (composing || (e && e.isComposing)) { refreshButton(); return; }
   codeInput.value = extractRaw(codeInput.value);
   if (lastBadChar) showHint(MSG.badChar.replace("{c}", lastBadChar));
   else clearHint();
@@ -683,6 +715,7 @@ codeInput.addEventListener("input", function () {
 
 // 粘贴：直接取剪贴板原文（避免横杠占位把末位挤掉）
 codeInput.addEventListener("paste", function (e) {
+  composing = false;
   const txt = (e.clipboardData || window.clipboardData).getData("text");
   if (txt === null || txt === undefined) return;
   e.preventDefault();
@@ -698,14 +731,19 @@ codeInput.addEventListener("paste", function (e) {
 
 // 失去焦点：格式化展示为 A-2-5-F-7-9
 codeInput.addEventListener("blur", function () {
+  if (composing) return;
   const raw = extractRaw(codeInput.value);
-  if (raw.length > 0) codeInput.value = formatWithDash(raw);
+  if (raw.length === CODE_LENGTH) codeInput.value = formatWithDash(raw);
+  else if (raw.length === 0) codeInput.value = "";
 });
 
 // 聚焦：全选，直接改写任意一位（避免“已满 6 位后再输入无反应”）
 codeInput.addEventListener("focus", function () {
   scrollCodeIntoView();
-  setTimeout(function () { try { codeInput.select(); } catch (err) {} }, 0);
+  setTimeout(function () {
+    if (composing) return;                       // 组合中不要打断
+    try { if (codeInput.value) codeInput.select(); } catch (err) {}
+  }, 0);
 });
 
 /* ---------- 软键盘遮挡修复（手机适配） ----------
@@ -756,6 +794,7 @@ function clearHint() { hintText.textContent = ""; }
 analyzeBtn.addEventListener("click", function () {
   // 双条件校验：缺哪项提示哪项（都不满足时优先提示图片）
   if (!hasPhoto()) { showHint(MSG.noPhoto); return; }
+  if (composing) { showHint("输入法尚未上屏，请稍候再点"); return; }
 
   let code = rawCode();
   if (code.length !== CODE_LENGTH) {
